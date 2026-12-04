@@ -179,6 +179,8 @@ df = import_holdings_file(
 
 Supported files: WisdomTree (`fund-holdings-<number>.csv`: sector, name, weight). The file name carries WisdomTree's product number; known numbers are mapped to ISIN and ticker (`data/wisdomtree_funds.csv`), so `import_holdings_file("WisdomTree", "fund-holdings-1000490.csv")` needs no further arguments. Add numbers from a fund page saved in your browser with `scripts/update_wisdomtree_funds.py`.
 
+Fidelity (UCITS ETFs; partner.fidelity.de blocks automated access): use the holdings download on the fund page (`FullFundHoldings_<ISIN>.xlsx`: ISIN, name, weight). The file states the fund and the holdings date, so `import_holdings_file("Fidelity", "FullFundHoldings_IE000PNL0242.xlsx")` needs no further arguments.
+
 ### Historical Holdings from SEC N-PORT Filings
 
 For providers that only publish recent holdings, `etf_scraper.edgar` retrieves historical holdings from the public N-PORT filings US registered funds make to the SEC. It works for any US registered ETF or mutual fund, not only the providers above.

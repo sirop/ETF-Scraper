@@ -96,3 +96,39 @@ def test_wisdomtree_funds_from_page():
         "fund_id": "1000490", "isin": "IE00BZ56TQ67", "ticker": "EGRA",
         "fund_name": "WisdomTree Eurozone Quality Dividend Growth UCITS ETF - EUR Acc",
     }
+
+
+FID_FILE = DATA_DIR.joinpath("Fidelity_FullFundHoldings_IE000PNL0242_20260930.xlsx")
+
+
+def test_fidelity_import_reads_fund_and_date_from_file():
+    df = import_holdings_file("Fidelity", FID_FILE)
+    assert list(df.columns[: len(HOLDINGS_COLUMNS)]) == HOLDINGS_COLUMNS
+    assert len(df) == 208
+    first = df.iloc[0]
+    assert (first["isin"], first["name"]) == ("US48020Q1076", "JONES LANG LASALLE")
+    assert np.isclose(first["weight"], 1.6689129345751126)
+    assert np.isclose(df["weight"].sum(), 99.8577, atol=1e-3)
+    assert (df["fund_isin"] == "IE000PNL0242").all()
+    assert df["fund_name"].iloc[0] == "Fidelity US Fundamental Small-Mid Cap UCITS ETF ACC-USD"
+    assert (df["as_of_date"] == pd.Timestamp("2026-09-30")).all()
+    assert (df["provider"] == "Fidelity").all()
+    assert (df["source"] == "manual_download").all()
+
+
+def test_fidelity_arguments_override_file(tmp_path, caplog):
+    path = tmp_path / "holdings.xlsx"  # no ISIN in the name: taken from the sheet name
+    shutil.copy(FID_FILE, path)
+    df = import_holdings_file("fidelity", path, as_of_date="2026-10-01")
+    assert (df["fund_isin"] == "IE000PNL0242").all()
+    assert (df["as_of_date"] == pd.Timestamp("2026-10-01")).all()
+    df = import_holdings_file("Fidelity", path, fund_isin="IE00OTHER001")
+    assert (df["fund_isin"] == "IE00OTHER001").all()
+    assert "is for IE000PNL0242" in caplog.text
+
+
+def test_fidelity_rejects_other_files(tmp_path):
+    other = tmp_path / "other.xlsx"
+    pd.DataFrame({"Ticker": ["ABC"], "Price": [1]}).to_excel(other, index=False)
+    with pytest.raises(ValueError, match="Not a Fidelity holdings file"):
+        import_holdings_file("Fidelity", other)

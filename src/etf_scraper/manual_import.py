@@ -11,7 +11,8 @@ format (see etf_scraper.holdings), with source "manual_download".
 
 No requests are made. Files often carry neither the fund's identity nor a date, so
 pass fund_isin / fund_ticker and as_of_date; without as_of_date the file's
-modification date (normally the download day) is used.
+modification date (normally the download day) is used. Files that state the fund
+and date themselves (Fidelity) need neither.
 """
 
 import html
@@ -32,9 +33,9 @@ logger = logging.getLogger(__name__)
 SOURCE_MANUAL = "manual_download"
 
 
-def _parse_wisdomtree(text: str) -> pd.DataFrame:
+def _parse_wisdomtree(path: Path) -> pd.DataFrame:
     """WisdomTree "fund-holdings-<id>.csv": Sector, Name, Weight ("5.86%")."""
-    df = read_table(text)
+    df = read_table(path.read_text(encoding="utf-8-sig"))
     missing = {"Name", "Weight"} - set(df.columns)
     if missing:
         raise ValueError(f"Not a WisdomTree holdings file, missing columns {sorted(missing)}")
@@ -47,8 +48,47 @@ def _parse_wisdomtree(text: str) -> pd.DataFrame:
     return df[df["name"].notna()].reset_index(drop=True)
 
 
-PARSERS: Dict[str, Callable[[str], pd.DataFrame]] = {
+ISIN_RE = re.compile(r"[A-Z]{2}[A-Z0-9]{9}[0-9]")
+FIDELITY_DATE_LABELS = {"datum:", "date:", "datum", "date"}
+
+
+def _parse_fidelity(path: Path) -> pd.DataFrame:
+    """Fidelity "FullFundHoldings_<ISIN>.xlsx" (fund page download, partner.fidelity.de):
+    one sheet named after the fund ISIN with the fund name in the first row, a
+    "Datum:"/"Date:" row, then ISIN, Name, weight in percent ("Gewichtung (%)").
+
+    The fund's ISIN, name and date go into fund_isin, fund_name and as_of_date.
+    """
+    sheets = pd.read_excel(path, header=None, sheet_name=None, dtype=object)
+    sheet_name, raw = next(iter(sheets.items()))
+    cells = raw.apply(lambda col: col.map(lambda v: str(v).strip() if pd.notna(v) else ""))
+    header_rows = cells.index[cells.iloc[:, 0].str.upper() == "ISIN"]
+    if not len(header_rows) or raw.shape[1] < 3:
+        raise ValueError("Not a Fidelity holdings file, no ISIN / Name / weight header")
+    header = header_rows[0]
+    meta = cells.loc[: header - 1]
+
+    df = raw.loc[header + 1 :, raw.columns[:3]].copy()
+    df.columns = ["isin", "name", "weight"]
+    df["isin"] = df["isin"].map(lambda v: str(v).strip().upper() if pd.notna(v) else None)
+    df["name"] = df["name"].map(lambda v: str(v).strip() if pd.notna(v) else None)
+    df["weight"] = to_number(df["weight"]).values
+    df = df[df["name"].notna() & (df["name"] != "")].reset_index(drop=True)
+
+    date_row = meta[meta.iloc[:, 0].str.lower().isin(FIDELITY_DATE_LABELS)]
+    if len(date_row):
+        df["as_of_date"] = pd.to_datetime(date_row.iloc[0, 1], errors="coerce", dayfirst=False)
+    if len(meta) and meta.iloc[0, 0] and meta.iloc[0, 0].lower() not in FIDELITY_DATE_LABELS:
+        df["fund_name"] = meta.iloc[0, 0]
+    fund_isin = ISIN_RE.fullmatch(str(sheet_name).strip().upper()) or ISIN_RE.search(path.name.upper())
+    if fund_isin:
+        df["fund_isin"] = fund_isin[0]
+    return df
+
+
+PARSERS: Dict[str, Callable[[Path], pd.DataFrame]] = {
     "WisdomTree": _parse_wisdomtree,
+    "Fidelity": _parse_fidelity,
 }
 
 # ---------------------------------------------------------------- WisdomTree ids
@@ -110,13 +150,19 @@ def import_holdings_file(
     - provider: one of PARSERS, eg "WisdomTree"
     - path: the downloaded file
     - fund_isin, fund_ticker: the fund the file belongs to (files often omit it)
-    - as_of_date: the holdings date; defaults to the file's modification date
+    - as_of_date: the holdings date; defaults to the date in the file, else the
+      file's modification date
     """
     key = next((k for k in PARSERS if k.lower() == provider.lower()), None)
     if key is None:
         raise ValueError(f"No manual import for {provider!r}, available: {', '.join(PARSERS)}")
     path = Path(path).expanduser()
-    df = PARSERS[key](path.read_text(encoding="utf-8-sig"))
+    df = PARSERS[key](path)
+    if "fund_isin" in df:
+        file_isin = df.pop("fund_isin").iloc[0] if len(df) else None
+        if fund_isin and file_isin and fund_isin.upper() != file_isin:
+            logger.warning(f"{key}: {path.name} is for {file_isin}, not {fund_isin.upper()}")
+        fund_isin = fund_isin or file_isin
 
     if key == "WisdomTree" and not (fund_isin or fund_ticker):
         m = WT_FILE_ID_RE.search(path.name)
@@ -131,10 +177,12 @@ def import_holdings_file(
                 "scripts/update_wisdomtree_funds.py"
             )
 
-    if as_of_date is None:
+    if as_of_date is not None:
+        df["as_of_date"] = pd.Timestamp(as_of_date)
+    elif "as_of_date" not in df or df["as_of_date"].isna().all():
         as_of_date = datetime.fromtimestamp(path.stat().st_mtime).date()
         logger.info(f"{key}: no holdings date given, using the file date {as_of_date}")
-    df["as_of_date"] = pd.Timestamp(as_of_date)
+        df["as_of_date"] = pd.Timestamp(as_of_date)
     return normalize_holdings(
         df,
         fund_ticker=fund_ticker,
